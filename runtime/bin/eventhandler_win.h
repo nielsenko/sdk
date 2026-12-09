@@ -37,15 +37,7 @@ class SocketHandle;
 // socket for the client.
 class OverlappedBuffer {
  public:
-  enum Operation {
-    kAccept,
-    kRead,
-    kRecvFrom,
-    kWrite,
-    kSendTo,
-    kDisconnect,
-    kConnect
-  };
+  enum Operation { kAccept, kRead, kRecvFrom, kWrite, kSendTo, kConnect };
 
   static std::unique_ptr<OverlappedBuffer> AllocateAcceptBuffer(
       Handle* handle,
@@ -60,8 +52,6 @@ class OverlappedBuffer {
   static std::unique_ptr<OverlappedBuffer> AllocateSendToBuffer(
       Handle* handle,
       int buffer_size);
-  static std::unique_ptr<OverlappedBuffer> AllocateDisconnectBuffer(
-      Handle* handle);
   static std::unique_ptr<OverlappedBuffer> AllocateConnectBuffer(
       Handle* handle);
 
@@ -443,8 +433,6 @@ class ClientSocket : public DescriptorInfoSingleMixin<SocketHandle> {
 
   // Internal interface used by the event handler.
   virtual bool IssueReadLocked(MonitorLocker* ml);
-  void IssueDisconnectLocked(MonitorLocker* ml);
-  void DisconnectComplete();
   void CloseIfDeferred();
   void ConnectComplete();
 
@@ -465,12 +453,13 @@ class ClientSocket : public DescriptorInfoSingleMixin<SocketHandle> {
   void mark_closed() { closed_ = true; }
 
 #if defined(DEBUG)
-  static intptr_t disconnecting() { return disconnecting_; }
+  static intptr_t deferred_closes() { return deferred_closes_; }
 #endif
 
  private:
   virtual bool IssueWriteLocked(MonitorLocker* ml,
                                 std::unique_ptr<OverlappedBuffer> buffer);
+  void CloseSocket();
 
   ClientSocket* next_;
   bool connected_;
@@ -480,7 +469,7 @@ class ClientSocket : public DescriptorInfoSingleMixin<SocketHandle> {
   std::unique_ptr<RawAddr> remote_addr_;
 
 #if defined(DEBUG)
-  static intptr_t disconnecting_;
+  static intptr_t deferred_closes_;
 #endif
 
   DISALLOW_COPY_AND_ASSIGN(ClientSocket);
@@ -554,11 +543,6 @@ class EventHandlerImplementation {
     return connect_ex_;
   }
 
-  LPFN_DISCONNECTEX disconnect_ex() {
-    InitializeSocketExtensions();
-    return disconnect_ex_;
-  }
-
   LPFN_GETACCEPTEXSOCKADDRS get_accept_ex_sockaddrs() {
     InitializeSocketExtensions();
     return get_accept_ex_sockaddrs_;
@@ -579,9 +563,6 @@ class EventHandlerImplementation {
   void HandleWrite(Handle* handle,
                    int bytes,
                    std::unique_ptr<OverlappedBuffer> buffer);
-  void HandleDisconnect(ClientSocket* client_socket,
-                        int bytes,
-                        std::unique_ptr<OverlappedBuffer> buffer);
   void HandleConnect(ClientSocket* client_socket,
                      int bytes,
                      std::unique_ptr<OverlappedBuffer> buffer);
@@ -596,7 +577,6 @@ class EventHandlerImplementation {
   std::atomic<bool> socket_extensions_initialized_{false};
   LPFN_ACCEPTEX accept_ex_ = nullptr;
   LPFN_CONNECTEX connect_ex_ = nullptr;
-  LPFN_DISCONNECTEX disconnect_ex_ = nullptr;
   LPFN_GETACCEPTEXSOCKADDRS get_accept_ex_sockaddrs_ = nullptr;
 
   DISALLOW_COPY_AND_ASSIGN(EventHandlerImplementation);

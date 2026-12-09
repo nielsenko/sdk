@@ -144,11 +144,6 @@ std::unique_ptr<OverlappedBuffer> OverlappedBuffer::AllocateSendToBuffer(
   return AllocateBuffer(handle, buffer_size, kSendTo);
 }
 
-std::unique_ptr<OverlappedBuffer> OverlappedBuffer::AllocateDisconnectBuffer(
-    Handle* handle) {
-  return AllocateBuffer(handle, 0, kDisconnect);
-}
-
 std::unique_ptr<OverlappedBuffer> OverlappedBuffer::AllocateConnectBuffer(
     Handle* handle) {
   return AllocateBuffer(handle, 0, kConnect);
@@ -794,7 +789,7 @@ void StdHandle::DoCloseLocked(MonitorLocker* ml) {
 }
 
 #if defined(DEBUG)
-intptr_t ClientSocket::disconnecting_ = 0;
+intptr_t ClientSocket::deferred_closes_ = 0;
 #endif
 
 void ClientSocket::Shutdown(int how) {
@@ -812,9 +807,22 @@ void ClientSocket::Shutdown(int how) {
 }
 
 void ClientSocket::DoCloseLocked(MonitorLocker* ml) {
-  // Always do a shutdown before initiating a disconnect.
+  // Always do a shutdown before closing.
   shutdown(socket(), SD_BOTH);
-  IssueDisconnectLocked(ml);
+  // closesocket cancels a pending write, whose data Dart already counts as
+  // written, so closing waits for it (see CloseIfDeferred).
+  if (HasPendingWrite()) {
+    close_deferred_ = true;
+#if defined(DEBUG)
+    deferred_closes_++;
+#endif
+  } else {
+    CloseSocket();
+  }
+  // Dart may now close its ports and the VM shut down, which leaks this
+  // ClientSocket if its close is still deferred.
+  NotifyAllDartPorts(1 << kDestroyedEvent);
+  RemoveAllPorts();
   handle_ = INVALID_HANDLE_VALUE;
 }
 
@@ -856,44 +864,22 @@ bool ClientSocket::IssueWriteLocked(MonitorLocker* ml,
   return false;
 }
 
-void ClientSocket::IssueDisconnectLocked(MonitorLocker* ml) {
-  // Closed without DisconnectEx: Windows bugchecks when a process exits with
-  // one pending on an AF_UNIX socket (dartbug.com/65205). closesocket cancels
-  // a pending write, whose data Dart already counts as written, so closing
-  // waits for it (see CloseIfDeferred).
-  if (HasPendingWrite()) {
-    close_deferred_ = true;
-  } else {
-    DisconnectComplete();
-  }
-  // When the Dart side receives this event, it may decide to close its Dart
-  // ports. When all ports are closed, the VM will shut down. The EventHandler
-  // will then shut down. If the EventHandler shuts down before this
-  // asynchronous disconnect finishes, this ClientSocket will be leaked.
-  // TODO(dart:io): Retain a list of client sockets that are in the process of
-  // disconnecting. Disconnect them forcefully, and clean up their resources
-  // when the EventHandler shuts down.
-  NotifyAllDartPorts(1 << kDestroyedEvent);
-  RemoveAllPorts();
-#if defined(DEBUG)
-  disconnecting_++;
-#endif
-}
-
-void ClientSocket::DisconnectComplete() {
+void ClientSocket::CloseSocket() {
+  // Without SO_LINGER, closesocket returns at once and Windows sends any
+  // queued data in the background.
   closesocket(socket());
   data_ready_ = nullptr;
   mark_closed();
-#if defined(DEBUG)
-  disconnecting_--;
-#endif
 }
 
 void ClientSocket::CloseIfDeferred() {
   MonitorLocker ml(&monitor_);
   if (!close_deferred_) return;
   close_deferred_ = false;
-  DisconnectComplete();
+  CloseSocket();
+#if defined(DEBUG)
+  deferred_closes_--;
+#endif
 }
 
 void ClientSocket::ConnectComplete() {
@@ -1172,13 +1158,6 @@ void EventHandlerImplementation::HandleWrite(
   }
 }
 
-void EventHandlerImplementation::HandleDisconnect(
-    ClientSocket* client_socket,
-    int bytes,
-    std::unique_ptr<OverlappedBuffer> buffer) {
-  client_socket->DisconnectComplete();
-}
-
 void EventHandlerImplementation::HandleConnect(
     ClientSocket* client_socket,
     int bytes,
@@ -1211,8 +1190,6 @@ static const char* OperationName(OverlappedBuffer::Operation op) {
       return "Write";
     case OverlappedBuffer::kSendTo:
       return "SendTo";
-    case OverlappedBuffer::kDisconnect:
-      return "Disconnect";
     case OverlappedBuffer::kConnect:
       return "Connect";
   }
@@ -1243,11 +1220,6 @@ void EventHandlerImplementation::HandleIOCompletion(int32_t bytes,
     case OverlappedBuffer::kWrite:
     case OverlappedBuffer::kSendTo: {
       HandleWrite(handle, bytes, std::move(buffer));
-      break;
-    }
-    case OverlappedBuffer::kDisconnect: {
-      HandleDisconnect(static_cast<ClientSocket*>(handle), bytes,
-                       std::move(buffer));
       break;
     }
     case OverlappedBuffer::kConnect: {
@@ -1329,7 +1301,6 @@ void EventHandlerImplementation::InitializeSocketExtensions() {
                            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
   GetSocketExtensionFunction(dummy, WSAID_ACCEPTEX, &accept_ex_);
   GetSocketExtensionFunction(dummy, WSAID_CONNECTEX, &connect_ex_);
-  GetSocketExtensionFunction(dummy, WSAID_DISCONNECTEX, &disconnect_ex_);
   GetSocketExtensionFunction(dummy, WSAID_GETACCEPTEXSOCKADDRS,
                              &get_accept_ex_sockaddrs_);
   socket_extensions_initialized_.store(true);
@@ -1417,7 +1388,7 @@ void EventHandlerImplementation::EventHandlerEntry(uword args) {
   }
 
 // In a Debug build, drain the IO completion port to make sure we aren't
-// leaking any (non-disconnecting) Handles. In a Release build, we don't care
+// leaking any (non-closing) Handles. In a Release build, we don't care
 // because the VM is going down, and the asserts below are Debug-only.
 #if defined(DEBUG)
   while (true) {
@@ -1434,13 +1405,13 @@ void EventHandlerImplementation::EventHandlerEntry(uword args) {
   // Handles or Sockets.
   // TODO(dart:io): It would be nice to be able to assert here that:
   //     ReferenceCounted<Handle>::instances() == 0;
-  // However, we cannot at the moment. See the TODO on:
-  //     ClientSocket::IssueDisconnect()
+  // However, we cannot at the moment. A ClientSocket whose close waits for a
+  // pending write is leaked (see ClientSocket::DoCloseLocked).
   // Furthermore, if the Dart program references stdin, but does not
   // explicitly close it, then the StdHandle for it will be leaked to here.
   const intptr_t stdin_leaked = (StdHandle::StdinPtr() == nullptr) ? 0 : 1;
   DEBUG_ASSERT(ReferenceCounted<Handle>::instances() ==
-               ClientSocket::disconnecting() + stdin_leaked);
+               ClientSocket::deferred_closes() + stdin_leaked);
   DEBUG_ASSERT(ReferenceCounted<Socket>::instances() == 0);
 #endif  // defined(DEBUG)
   handler->NotifyShutdownDone();
