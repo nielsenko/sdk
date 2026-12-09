@@ -445,6 +445,7 @@ class ClientSocket : public DescriptorInfoSingleMixin<SocketHandle> {
   virtual bool IssueReadLocked(MonitorLocker* ml);
   void IssueDisconnectLocked(MonitorLocker* ml);
   void DisconnectComplete();
+  void CloseIfDeferred();
   void ConnectComplete();
 
   virtual void DoCloseLocked(MonitorLocker* ml);
@@ -474,6 +475,8 @@ class ClientSocket : public DescriptorInfoSingleMixin<SocketHandle> {
   ClientSocket* next_;
   bool connected_;
   bool closed_;
+  // Set while closing waits for a pending write to complete.
+  bool close_deferred_ = false;
   std::unique_ptr<RawAddr> remote_addr_;
 
 #if defined(DEBUG)

@@ -49,15 +49,6 @@ static intptr_t Create(const RawAddr& addr) {
     return -1;
   }
 
-  linger l;
-  l.l_onoff = 1;
-  l.l_linger = 10;
-  int status = setsockopt(s, SOL_SOCKET, SO_LINGER, reinterpret_cast<char*>(&l),
-                          sizeof(l));
-  if (status != NO_ERROR) {
-    FATAL("Failed setting SO_LINGER on socket");
-  }
-
   ClientSocket* client_socket = new ClientSocket(s);
   return reinterpret_cast<intptr_t>(client_socket);
 }
