@@ -583,7 +583,7 @@ void ListenSocket::AcceptComplete(int32_t bytes,
 
       // Insert the accepted socket into the list.
       ClientSocket* client_socket =
-          new ClientSocket(client, std::move(raw_remote_addr));
+          new ClientSocket(client, sa_family_, std::move(raw_remote_addr));
       client_socket->mark_connected();
       if (accepted_head_ == nullptr) {
         accepted_head_ = client_socket;
@@ -857,16 +857,28 @@ bool ClientSocket::IssueWriteLocked(MonitorLocker* ml,
 }
 
 void ClientSocket::IssueDisconnectLocked(MonitorLocker* ml) {
-  auto buffer = OverlappedBuffer::AllocateDisconnectBuffer(this);
-  BOOL ok = EventHandler::delegate()->disconnect_ex()(
-      socket(), buffer->GetCleanOverlapped(), TF_REUSE_SOCKET, 0);
-  // DisconnectEx works like other OverlappedIO APIs, where we can get either an
-  // immediate success or delayed operation by WSA_IO_PENDING being set.
-  if (ok || (WSAGetLastError() != WSA_IO_PENDING)) {
-    DisconnectComplete();
+  if (sa_family_ == AF_UNIX) {
+    // AF_UNIX sockets are closed directly: Windows bugchecks when a process
+    // exits with a DisconnectEx pending on one (dartbug.com/65205).
+    // closesocket cancels a pending write, whose data Dart already counts as
+    // written, so closing waits for it (see CloseIfDeferred).
+    if (HasPendingWrite()) {
+      close_deferred_ = true;
+    } else {
+      DisconnectComplete();
+    }
   } else {
-    // Completing asynchronously.
-    buffer.release();  // HandleIOCompletion will take ownership.
+    auto buffer = OverlappedBuffer::AllocateDisconnectBuffer(this);
+    BOOL ok = EventHandler::delegate()->disconnect_ex()(
+        socket(), buffer->GetCleanOverlapped(), TF_REUSE_SOCKET, 0);
+    // DisconnectEx works like other OverlappedIO APIs, where we can get either
+    // an immediate success or delayed operation by WSA_IO_PENDING being set.
+    if (ok || (WSAGetLastError() != WSA_IO_PENDING)) {
+      DisconnectComplete();
+    } else {
+      // Completing asynchronously.
+      buffer.release();  // HandleIOCompletion will take ownership.
+    }
   }
   // When the Dart side receives this event, it may decide to close its Dart
   // ports. When all ports are closed, the VM will shut down. The EventHandler
@@ -889,6 +901,13 @@ void ClientSocket::DisconnectComplete() {
 #if defined(DEBUG)
   disconnecting_--;
 #endif
+}
+
+void ClientSocket::CloseIfDeferred() {
+  MonitorLocker ml(&monitor_);
+  if (!close_deferred_) return;
+  close_deferred_ = false;
+  DisconnectComplete();
 }
 
 void ClientSocket::ConnectComplete() {
@@ -1152,6 +1171,9 @@ void EventHandlerImplementation::HandleWrite(
     int bytes,
     std::unique_ptr<OverlappedBuffer> buffer) {
   handle->WriteComplete(std::move(buffer));
+  if (handle->is_client_socket()) {
+    reinterpret_cast<ClientSocket*>(handle)->CloseIfDeferred();
+  }
 
   if (bytes >= 0) {
     if (!handle->IsError() && !handle->IsClosing()) {

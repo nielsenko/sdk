@@ -424,8 +424,10 @@ class ListenSocket : public DescriptorInfoMultipleMixin<SocketHandle> {
 class ClientSocket : public DescriptorInfoSingleMixin<SocketHandle> {
  public:
   explicit ClientSocket(intptr_t s,
+                        ADDRESS_FAMILY sa_family,
                         std::unique_ptr<RawAddr>&& remote_addr = nullptr)
       : DescriptorInfoSingleMixin(s, kClientSocket),
+        sa_family_(sa_family),
         next_(nullptr),
         connected_(false),
         closed_(false),
@@ -445,6 +447,7 @@ class ClientSocket : public DescriptorInfoSingleMixin<SocketHandle> {
   virtual bool IssueReadLocked(MonitorLocker* ml);
   void IssueDisconnectLocked(MonitorLocker* ml);
   void DisconnectComplete();
+  void CloseIfDeferred();
   void ConnectComplete();
 
   virtual void DoCloseLocked(MonitorLocker* ml);
@@ -471,9 +474,12 @@ class ClientSocket : public DescriptorInfoSingleMixin<SocketHandle> {
   virtual bool IssueWriteLocked(MonitorLocker* ml,
                                 std::unique_ptr<OverlappedBuffer> buffer);
 
+  const ADDRESS_FAMILY sa_family_;
   ClientSocket* next_;
   bool connected_;
   bool closed_;
+  // Set while closing waits for a pending write to complete.
+  bool close_deferred_ = false;
   std::unique_ptr<RawAddr> remote_addr_;
 
 #if defined(DEBUG)

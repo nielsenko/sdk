@@ -49,16 +49,20 @@ static intptr_t Create(const RawAddr& addr) {
     return -1;
   }
 
-  linger l;
-  l.l_onoff = 1;
-  l.l_linger = 10;
-  int status = setsockopt(s, SOL_SOCKET, SO_LINGER, reinterpret_cast<char*>(&l),
-                          sizeof(l));
-  if (status != NO_ERROR) {
-    FATAL("Failed setting SO_LINGER on socket");
+  // AF_UNIX sockets are closed with a plain closesocket (see
+  // ClientSocket::IssueDisconnectLocked), which a linger would block on.
+  if (addr.ss.ss_family != AF_UNIX) {
+    linger l;
+    l.l_onoff = 1;
+    l.l_linger = 10;
+    int status = setsockopt(s, SOL_SOCKET, SO_LINGER,
+                            reinterpret_cast<char*>(&l), sizeof(l));
+    if (status != NO_ERROR) {
+      FATAL("Failed setting SO_LINGER on socket");
+    }
   }
 
-  ClientSocket* client_socket = new ClientSocket(s);
+  ClientSocket* client_socket = new ClientSocket(s, addr.ss.ss_family);
   return reinterpret_cast<intptr_t>(client_socket);
 }
 
